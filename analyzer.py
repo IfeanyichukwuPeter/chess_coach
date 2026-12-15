@@ -16,10 +16,21 @@ PIECE_VALUES = {
 }
 
 
+def pov_cp(info, color, clip=1000):
+    """Eval in centipawns from `color`'s side, with mates and huge swings capped at +/-1000."""
+    s = info["score"].pov(color).score(mate_score=clip)
+    return max(-clip, min(clip, s))
+
+
 def detect_phase(board: chess.Board) -> str:
     non_pawn = sum(
         len(board.pieces(pt, c)) * val
-        for pt, val in [(chess.QUEEN, 9), (chess.ROOK, 5), (chess.BISHOP, 3), (chess.KNIGHT, 3)]
+        for pt, val in [
+            (chess.QUEEN, 9),
+            (chess.ROOK, 5),
+            (chess.BISHOP, 3),
+            (chess.KNIGHT, 3),
+        ]
         for c in (chess.WHITE, chess.BLACK)
     )
     if board.fullmove_number <= 10 and non_pawn >= 54:
@@ -29,7 +40,9 @@ def detect_phase(board: chess.Board) -> str:
     return "middlegame"
 
 
-def extract_board_facts(board_before: chess.Board, played_move: chess.Move, best_move: chess.Move | None) -> str:
+def extract_board_facts(
+    board_before: chess.Board, played_move: chess.Move, best_move: chess.Move | None
+) -> str:
     facts = []
     user_color = board_before.turn
     opp_color = not user_color
@@ -52,37 +65,55 @@ def extract_board_facts(board_before: chess.Board, played_move: chess.Move, best
             attackers = board_after.attackers(opp_color, sq)
             defenders = board_after.attackers(user_color, sq)
             if attackers and not defenders:
-                hanging.append(f"undefended {chess.piece_name(piece.piece_type)} on {chess.square_name(sq)}")
+                hanging.append(
+                    f"undefended {chess.piece_name(piece.piece_type)} on {chess.square_name(sq)}"
+                )
             elif attackers:
-                min_att = min(PIECE_VALUES.get(board_after.piece_type_at(a), 10) for a in attackers)
+                min_att = min(
+                    PIECE_VALUES.get(board_after.piece_type_at(a), 10)
+                    for a in attackers
+                )
                 own_val = PIECE_VALUES.get(piece.piece_type, 0)
                 if min_att < own_val:
-                    hanging.append(f"{chess.piece_name(piece.piece_type)} on {chess.square_name(sq)} attacked by lesser piece")
+                    hanging.append(
+                        f"{chess.piece_name(piece.piece_type)} on {chess.square_name(sq)} attacked by lesser piece"
+                    )
 
     if hanging:
         facts.append("Leaves vulnerable: " + ", ".join(hanging[:3]) + ".")
 
     if best_move:
         if board_before.is_capture(best_move):
-            facts.append(f"Engine choice {board_before.san(best_move)} captures material.")
+            facts.append(
+                f"Engine choice {board_before.san(best_move)} captures material."
+            )
         if board_before.gives_check(best_move):
             facts.append(f"Engine choice {board_before.san(best_move)} gives check.")
 
-    return " ".join(facts) if facts else "Positional or tempo concession with no immediate hanging piece."
+    return (
+        " ".join(facts)
+        if facts
+        else "Positional or tempo concession with no immediate hanging piece."
+    )
 
 
-def evaluate_move(board_before: chess.Board, move: chess.Move, engine: chess.engine.SimpleEngine, depth: int = 15) -> dict:
+def evaluate_move(
+    board_before: chess.Board,
+    move: chess.Move,
+    engine: chess.engine.SimpleEngine,
+    depth: int = 15,
+) -> dict:
     user_color = board_before.turn
 
     info_before = engine.analyse(board_before, chess.engine.Limit(depth=depth))
-    score_before = info_before["score"].pov(user_color).score(mate_score=10000)
+    score_before = pov_cp(info_before, user_color)
 
     board_after = board_before.copy()
     board_after.push(move)
     info_after = engine.analyse(board_after, chess.engine.Limit(depth=depth))
-    score_after = info_after["score"].pov(user_color).score(mate_score=10000)
+    score_after = pov_cp(info_after, user_color)
 
-    cp_loss = max(0, (score_before or 0) - (score_after or 0))
+    cp_loss = max(0, score_before - score_after)
     pv = info_before.get("pv", [])
     best_move = pv[0] if pv else None
 
