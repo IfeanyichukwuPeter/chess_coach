@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Local data (your games and mistake log)
+*.db
+*.sqlite3
+
+# Editor settings (keep the shared launch config)
+.vscode/*
+!.vscode/launch.json
+.idea/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Tooling
+.pytest_cache/
+.coverage
+*.log
