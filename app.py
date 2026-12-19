@@ -6,7 +6,13 @@ import chess
 import chess.engine
 
 from db import init_db, log_mistake, get_dashboard_stats
-from analyzer import STOCKFISH_PATH, evaluate_move, generate_coaching_note, query_ollama
+from analyzer import (
+    STOCKFISH_PATH,
+    evaluate_move,
+    generate_coaching_note,
+    opponent_move,
+    query_ollama,
+)
 from importers import fetch_lichess_pgns, fetch_chesscom_pgns, audit_pgn_list
 
 app = FastAPI(title="Personal AI Chess Coach")
@@ -14,12 +20,14 @@ init_db()
 
 SESSION = {
     "board": chess.Board(),
-    "rating": 1200,
+    "rating": 800,
     "user_color": chess.WHITE,
 }
 
 
-def get_eval_bar_data(board: chess.Board, engine: chess.engine.SimpleEngine, depth: int = 13) -> dict:
+def get_eval_bar_data(
+    board: chess.Board, engine: chess.engine.SimpleEngine, depth: int = 13
+) -> dict:
     """Return White-POV centipawns, display label, and white fill percentage (5% to 95%)."""
     info = engine.analyse(board, chess.engine.Limit(depth=depth))
     pov_score = info["score"].pov(chess.WHITE)
@@ -40,7 +48,7 @@ def get_eval_bar_data(board: chess.Board, engine: chess.engine.SimpleEngine, dep
 
 
 class NewGameReq(BaseModel):
-    rating: int = 1200
+    rating: int = 800
     color: str = "white"
 
 
@@ -51,12 +59,12 @@ class MoveReq(BaseModel):
 class ImportReq(BaseModel):
     platform: str
     username: str
-    rating: int = 1200
+    rating: int = 800
     max_games: int = 3
 
 
 class PlanReq(BaseModel):
-    rating: int = 1200
+    rating: int = 800
     daily_minutes: int = 45
 
 
@@ -73,11 +81,10 @@ def new_game(req: NewGameReq):
 
     with chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH) as engine:
         if user_color == chess.BLACK:
-            engine.configure({"UCI_LimitStrength": True, "UCI_Elo": max(1320, min(2800, req.rating))})
-            res = engine.play(board, chess.engine.Limit(time=0.35))
-            engine_move_san = board.san(res.move)
-            engine_move_uci = res.move.uci()
-            board.push(res.move)
+            reply = opponent_move(engine, board, req.rating)
+            engine_move_san = board.san(reply)
+            engine_move_uci = reply.uci()
+            board.push(reply)
 
         engine.configure({"UCI_LimitStrength": False})
         eval_bar = get_eval_bar_data(board, engine, depth=13)
@@ -138,11 +145,10 @@ def make_move(req: MoveReq):
             )
 
         if not board.is_game_over():
-            engine.configure({"UCI_LimitStrength": True, "UCI_Elo": max(1320, min(2800, SESSION["rating"]))})
-            res = engine.play(board, chess.engine.Limit(time=0.35))
-            engine_move_san = board.san(res.move)
-            engine_move_uci = res.move.uci()
-            board.push(res.move)
+            reply = opponent_move(engine, board, SESSION["rating"])
+            engine_move_san = board.san(reply)
+            engine_move_uci = reply.uci()
+            board.push(reply)
 
         engine.configure({"UCI_LimitStrength": False})
         eval_bar = get_eval_bar_data(board, engine, depth=13)
@@ -168,7 +174,10 @@ def get_hint():
         engine.configure({"UCI_LimitStrength": False})
         info = engine.analyse(board, chess.engine.Limit(depth=15))
         best = info["pv"][0]
-        return {"hint": f"Stockfish suggests considering {board.san(best)}.", "uci": best.uci()}
+        return {
+            "hint": f"Stockfish suggests considering {board.san(best)}.",
+            "uci": best.uci(),
+        }
 
 
 @app.post("/api/undo")
@@ -191,7 +200,11 @@ def import_games(req: ImportReq):
         else:
             pgns = fetch_chesscom_pgns(req.username, req.max_games)
         findings = audit_pgn_list(pgns, req.platform, req.username, req.rating)
-        return {"imported_games": len(pgns), "mistakes_found": len(findings), "findings": findings}
+        return {
+            "imported_games": len(pgns),
+            "mistakes_found": len(findings),
+            "findings": findings,
+        }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -204,8 +217,20 @@ def stats():
 @app.post("/api/plan")
 def study_plan(req: PlanReq):
     data = get_dashboard_stats(limit=20)
-    phase_txt = "\n".join(f"- {p['phase']}: {p['count']} mistakes (avg -{p['avg_loss']} cp)" for p in data["phases"]) or "None recorded yet."
-    notes_txt = "\n".join(f"- [{m['phase']}] {m['played']} -> {m['best']}: {m['note']}" for m in data["recent"][:8]) or "None yet."
+    phase_txt = (
+        "\n".join(
+            f"- {p['phase']}: {p['count']} mistakes (avg -{p['avg_loss']} cp)"
+            for p in data["phases"]
+        )
+        or "None recorded yet."
+    )
+    notes_txt = (
+        "\n".join(
+            f"- [{m['phase']}] {m['played']} -> {m['best']}: {m['note']}"
+            for m in data["recent"][:8]
+        )
+        or "None yet."
+    )
 
     prompt = (
         f"Build a practical 7-day chess training plan for a ~{req.rating} Elo player with {req.daily_minutes} mins/day.\n"
@@ -320,7 +345,7 @@ def index():
           <div id="board" style="width: 420px"></div>
         </div>
         <div style="margin-top: 12px;">
-          <input id="rating" type="number" value="1200" style="width: 75px;" title="Your Elo" />
+          <input id="rating" type="number" value="800" style="width: 75px;" title="Your Elo" />
           <select id="side"><option value="white">Play White</option><option value="black">Play Black</option></select>
           <select id="promo" title="Promotion Piece">
             <option value="q">Promote: Queen</option>
@@ -536,7 +561,7 @@ def index():
     });
 
     async function startGame() {
-      const rating = parseInt(document.getElementById('rating').value || '1200');
+      const rating = parseInt(document.getElementById('rating').value || '800');
       const color = document.getElementById('side').value;
       const evalWrap = document.getElementById('evalWrap');
       if (color === 'black') evalWrap.classList.add('flipped');
@@ -592,7 +617,7 @@ def index():
         body: JSON.stringify({
           platform: document.getElementById('platform').value,
           username: document.getElementById('username').value,
-          rating: parseInt(document.getElementById('rating').value || '1200'),
+          rating: parseInt(document.getElementById('rating').value || '800'),
           max_games: parseInt(document.getElementById('maxGames').value || '3')
         })
       });
@@ -616,7 +641,7 @@ def index():
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          rating: parseInt(document.getElementById('rating').value || '1200'),
+          rating: parseInt(document.getElementById('rating').value || '800'),
           daily_minutes: parseInt(document.getElementById('dailyMins').value || '45')
         })
       });
