@@ -9,7 +9,9 @@ from pydantic import BaseModel
 import chess
 import chess.engine
 
+import time
 from db import init_db, log_mistake, get_dashboard_stats
+from progress import record_live
 from analyzer import (
     STOCKFISH_PATH,
     evaluate_move,
@@ -107,6 +109,8 @@ def new_game(req: NewGameReq):
     SESSION["board"] = board
     SESSION["rating"] = req.rating
     SESSION["user_color"] = user_color
+    SESSION["game_id"] = f"Coach {time.time_ns()}"
+    SESSION["stats"] = {"moves": 0, "mistakes": 0, "material": 0}
 
     engine_move_san = None
     engine_move_uci = None
@@ -167,7 +171,7 @@ def make_move(req: MoveReq):
             }
             log_mistake(
                 source="live_play",
-                game_id="Live Session",
+                game_id=SESSION.get("game_id", "Live Session"),
                 phase=detail["phase"],
                 fen=detail["fen"],
                 played=detail["played_san"],
@@ -176,6 +180,8 @@ def make_move(req: MoveReq):
                 facts=detail["facts"],
                 note=note,
             )
+
+        record_live(SESSION, detail)
 
         if not board.is_game_over():
             reply = opponent_move(engine, board, SESSION["rating"])

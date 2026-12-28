@@ -2,6 +2,7 @@
 
 import hashlib
 import sqlite3
+import time
 from datetime import date, timedelta
 
 from tags import tag_mistake
@@ -48,6 +49,34 @@ def record_game(game, color, findings):
                 my_moves,
                 len(findings),
                 material,
+            ),
+        )
+
+
+def record_live(session, detail):
+    """Update the row for the game being played against the coach, after each of your moves."""
+    key = session.setdefault("game_id", f"Coach {time.time_ns()}")
+    stats = session.setdefault("stats", {"moves": 0, "mistakes": 0, "material": 0})
+    stats["moves"] += 1
+    if detail["cp_loss"] >= 120:  # same bar as imported games, so the numbers compare
+        stats["mistakes"] += 1
+        tag = tag_mistake(
+            detail["fen"],
+            detail["played_san"],
+            detail["best_san"],
+            detail["facts"],
+            detail["cp_loss"],
+        )
+        stats["material"] += tag in MATERIAL_TAGS
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO games VALUES (?, ?, ?, ?, ?)",
+            (
+                key,
+                date.today().isoformat(),
+                stats["moves"],
+                stats["mistakes"],
+                stats["material"],
             ),
         )
 
