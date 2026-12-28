@@ -8,6 +8,7 @@ import chess.engine
 import chess.pgn
 from analyzer import STOCKFISH_PATH, evaluate_move, generate_coaching_note
 from db import log_mistake
+from progress import record_game
 
 CACHE_DIR = Path(__file__).resolve().parent / "pgn_cache"
 CACHE_LIMIT = 200  # games remembered per account
@@ -92,12 +93,14 @@ def fetch_chesscom_pgns(username: str, max_games: int = 5) -> list[str]:
     )
     archives_resp.raise_for_status()
     archives = archives_resp.json().get("archives", [])
-    if not archives:
-        return []
-    latest_games = (
-        requests.get(archives[-1], headers=headers, timeout=15).json().get("games", [])
-    )
-    return [g["pgn"] for g in reversed(latest_games[-max_games:]) if "pgn" in g]
+    # Walk back month by month until there are enough games.
+    pgns = []
+    for url in reversed(archives):
+        games = requests.get(url, headers=headers, timeout=15).json().get("games", [])
+        pgns += [g["pgn"] for g in reversed(games) if "pgn" in g]
+        if len(pgns) >= max_games:
+            break
+    return pgns[:max_games]
 
 
 def audit_pgn_list(
@@ -116,6 +119,7 @@ def audit_pgn_list(
             if user_color is None:
                 continue
 
+            first_finding = len(findings)
             board = game.board()
             for move in game.mainline_moves():
                 if board.turn == user_color:
@@ -144,4 +148,5 @@ def audit_pgn_list(
                             }
                         )
                 board.push(move)
+            record_game(game, user_color, findings[first_finding:])
     return findings
