@@ -1,6 +1,10 @@
 import math
+from pathlib import Path
+
+import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import chess
 import chess.engine
@@ -9,14 +13,30 @@ from db import init_db, log_mistake, get_dashboard_stats
 from analyzer import (
     STOCKFISH_PATH,
     evaluate_move,
+    explain_with_ai,
     generate_coaching_note,
+    ollama_generate,
     opponent_move,
-    query_ollama,
 )
-from importers import fetch_lichess_pgns, fetch_chesscom_pgns, audit_pgn_list
+from importers import (
+    fetch_lichess_pgns,
+    fetch_chesscom_pgns,
+    audit_pgn_list,
+    save_pgn_cache,
+    load_cached_pgns,
+    split_pgn_text,
+    games_played_by,
+)
 
 app = FastAPI(title="Personal AI Chess Coach")
 init_db()
+
+# Board libraries and piece images are served from ./static so the page works with no internet.
+app.mount(
+    "/static",
+    StaticFiles(directory=Path(__file__).resolve().parent / "static"),
+    name="static",
+)
 
 SESSION = {
     "board": chess.Board(),
@@ -61,6 +81,18 @@ class ImportReq(BaseModel):
     username: str
     rating: int = 800
     max_games: int = 3
+
+
+class ImportPgnReq(BaseModel):
+    pgn_text: str
+    username: str
+    rating: int = 800
+    max_games: int = 3
+
+
+class ExplainReq(BaseModel):
+    detail: dict
+    rating: int = 800
 
 
 class PlanReq(BaseModel):
@@ -131,6 +163,7 @@ def make_move(req: MoveReq):
                 "best": detail["best_san"],
                 "cp_loss": detail["cp_loss"],
                 "note": note,
+                "detail": detail,
             }
             log_mistake(
                 source="live_play",
@@ -194,17 +227,64 @@ def undo_turn():
 
 @app.post("/api/import")
 def import_games(req: ImportReq):
+    note = None
     try:
-        if req.platform == "lichess":
-            pgns = fetch_lichess_pgns(req.username, req.max_games)
-        else:
-            pgns = fetch_chesscom_pgns(req.username, req.max_games)
+        fetch = fetch_lichess_pgns if req.platform == "lichess" else fetch_chesscom_pgns
+        try:
+            pgns = fetch(req.username, req.max_games)
+            save_pgn_cache(req.platform, req.username, pgns)
+        except (requests.ConnectionError, requests.Timeout):
+            pgns = load_cached_pgns(req.platform, req.username, req.max_games)
+            if not pgns:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Can't reach the internet and no games are saved for this username yet. "
+                        "Connect once to download them, or use 'Analyze PGN file' with a file you already have."
+                    ),
+                )
+            note = f"No internet connection, so I used {len(pgns)} game(s) saved from your last online import."
         findings = audit_pgn_list(pgns, req.platform, req.username, req.rating)
         return {
             "imported_games": len(pgns),
             "mistakes_found": len(findings),
             "findings": findings,
+            "note": note,
         }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/import_pgn")
+def import_pgn(req: ImportPgnReq):
+    """Audit games from a .pgn file. Needs no internet."""
+    try:
+        games = split_pgn_text(req.pgn_text)
+        if not games:
+            raise HTTPException(
+                status_code=400,
+                detail="No games found in that file. Is it a PGN export?",
+            )
+        mine = games_played_by(games, req.username)
+        if not mine:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{req.username}' isn't a player in any of the {len(games)} game(s) in that file. "
+                "Type your username exactly as it appears in the PGN.",
+            )
+        chosen = mine[: req.max_games]
+        findings = audit_pgn_list(chosen, "pgn_file", req.username, req.rating)
+        note = f"Found {len(games)} game(s) in the file, {len(mine)} with you in them. Audited the first {len(chosen)}."
+        return {
+            "imported_games": len(chosen),
+            "mistakes_found": len(findings),
+            "findings": findings,
+            "note": note,
+        }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -212,6 +292,18 @@ def import_games(req: ImportReq):
 @app.get("/api/stats")
 def stats():
     return get_dashboard_stats()
+
+
+@app.post("/api/explain")
+def explain(req: ExplainReq):
+    """Ask the local AI model to explain one mistake in plain English."""
+    needed = {"phase", "played_san", "cp_loss", "facts", "best_san", "pv_san"}
+    if not needed.issubset(req.detail):
+        raise HTTPException(status_code=400, detail="Missing mistake details.")
+    text, problem = explain_with_ai(req.detail, req.rating)
+    if problem:
+        raise HTTPException(status_code=503, detail=problem)
+    return {"note": text}
 
 
 @app.post("/api/plan")
@@ -237,13 +329,14 @@ def study_plan(req: PlanReq):
         f"Phase weakness stats:\n{phase_txt}\n\nRecent game mistakes:\n{notes_txt}\n"
         "Include daily time blocks, specific puzzle motifs to drill, and clear game-review habits."
     )
-    plan = query_ollama(prompt)
+    plan, problem = ollama_generate(prompt, num_predict=700)
     if not plan:
         plan = (
             f"7-Day Routine ({req.daily_minutes} mins/day for ~{req.rating} Elo):\n"
             f"1. Daily Tactics ({int(req.daily_minutes * 0.4)} min): Focus on checks, captures, and undefended pieces.\n"
             f"2. Rapid Game ({int(req.daily_minutes * 0.4)} min): Play 15+10 rapid; pause before every move to check opponent threats.\n"
-            f"3. Review ({int(req.daily_minutes * 0.2)} min): Audit your biggest centipawn drops from your weakness stats:\n{phase_txt}"
+            f"3. Review ({int(req.daily_minutes * 0.2)} min): Audit your biggest centipawn drops from your weakness stats:\n{phase_txt}\n\n"
+            f"(This is the built-in plan. The AI plan wasn't available: {problem})"
         )
     return {"plan": plan}
 
@@ -255,7 +348,7 @@ def index():
 <head>
   <meta charset="utf-8" />
   <title>Personal AI Chess Coach</title>
-  <link rel="stylesheet" href="https://unpkg.com/@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css" />
+  <link rel="stylesheet" href="/static/vendor/chessboard-1.0.0.min.css" />
   <style>
     body { font-family: system-ui, sans-serif; background: #121417; color: #e6edf3; margin: 0; padding: 24px; }
     .grid { display: grid; grid-template-columns: 495px 1fr; gap: 24px; max-width: 1250px; margin: auto; }
@@ -364,11 +457,15 @@ def index():
 
     <div>
       <div class="card">
-        <h3>Import & Audit Online Games (Lichess / Chess.com)</h3>
+        <h3>Import & Audit Games <span id="netStatus" style="font-size: 12px; font-weight: normal;"></span></h3>
         <select id="platform"><option value="lichess">Lichess</option><option value="chesscom">Chess.com</option></select>
         <input id="username" placeholder="Username" />
         <input id="maxGames" type="number" value="3" min="1" max="10" style="width: 60px;" />
-        <button onclick="importGames()">Analyze Games</button>
+        <button onclick="importGames()">Analyze Online Games</button>
+        <div style="margin-top: 10px;">
+          <input id="pgnFile" type="file" accept=".pgn,.txt" />
+          <button class="secondary" onclick="importPgnFile()">Analyze PGN file (works offline)</button>
+        </div>
         <div id="importOut" style="margin-top: 10px;"></div>
       </div>
 
@@ -383,9 +480,9 @@ def index():
     </div>
   </div>
 
-  <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
-  <script src="https://unpkg.com/@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js"></script>
+  <script src="/static/vendor/jquery.min.js"></script>
+  <script src="/static/vendor/chess.js"></script>
+  <script src="/static/vendor/chessboard-1.0.0.min.js"></script>
   <script>
     let game = new Chess();
     let selectedSquare = null;
@@ -502,7 +599,9 @@ def index():
 
       if (data.coaching) {
         box.className = 'alert';
-        box.innerHTML = `<b>Mistake (-${data.coaching.cp_loss} cp):</b> Played <b>${data.coaching.played}</b>, best was <b>${data.coaching.best}</b>.<br>${data.coaching.note}`;
+        lastCoachingDetail = data.coaching.detail;
+        box.innerHTML = `<b>Mistake (-${data.coaching.cp_loss} cp):</b> Played <b>${data.coaching.played}</b>, best was <b>${data.coaching.best}</b>.<br>${data.coaching.note}` +
+          `<br><button class="secondary" id="liveAiBtn" onclick="explainLive()">Explain with AI</button><div id="liveAi" style="margin-top: 8px;"></div>`;
       } else {
         box.className = 'ok';
         box.innerHTML = data.game_over ? `Game over: ${data.result}` : `Solid move! (-${data.cp_loss} cp, best: ${data.best_move}) Coach replied: <b>${data.engine_move || ''}</b>`;
@@ -514,7 +613,7 @@ def index():
     let board = Chessboard('board', {
       draggable: true,
       position: 'start',
-      pieceTheme: 'https://chessboardjs.com/img/chesspieces/wikipedia/{piece}.png',
+      pieceTheme: '/static/vendor/img/chesspieces/wikipedia/{piece}.png',
       onDragStart: (source, piece) => {
         if (busy || game.game_over()) return false;
         if ((game.turn() === 'w' && piece.search(/^b/) !== -1) ||
@@ -608,24 +707,107 @@ def index():
       renderBoardDecorations();
     }
 
+    function esc(t) {
+      return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function updateNetStatus() {
+      const el = document.getElementById('netStatus');
+      el.innerText = navigator.onLine ? '(online)' : '(offline: use a PGN file or saved games)';
+    }
+    window.addEventListener('online', updateNetStatus);
+    window.addEventListener('offline', updateNetStatus);
+    updateNetStatus();
+
+    let lastCoachingDetail = null;
+    let lastFindings = [];
+
+    async function requestExplanation(detail, outEl, btn) {
+      const label = btn.innerText;
+      btn.disabled = true;
+      btn.innerText = 'Asking the AI... (can take a minute on a slow computer)';
+      outEl.innerText = '';
+      try {
+        const res = await fetch('/api/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ detail: detail, rating: parseInt(document.getElementById('rating').value || '800') })
+        });
+        const data = await res.json();
+        outEl.innerHTML = res.ok ? `<b>AI coach:</b> ${esc(data.note)}` : `<i>${esc(data.detail)}</i>`;
+      } catch (err) {
+        outEl.innerText = 'Could not reach the coach server. Is it still running?';
+      }
+      btn.disabled = false;
+      btn.innerText = label;
+    }
+
+    function explainLive() {
+      requestExplanation(lastCoachingDetail, document.getElementById('liveAi'), document.getElementById('liveAiBtn'));
+    }
+
+    function explainFinding(i) {
+      requestExplanation(lastFindings[i], document.getElementById('ai' + i), document.getElementById('aiBtn' + i));
+    }
+
+    function showImportResult(data, out) {
+      lastFindings = data.findings;
+      out.innerHTML = (data.note ? `<i>${esc(data.note)}</i><br>` : '') +
+        `Audited <b>${data.imported_games}</b> games, found <b>${data.mistakes_found}</b> key mistakes:<br>` +
+        data.findings.map((f, i) => `<div class="alert"><b>${esc(f.game)} (Move ${f.move_num}):</b> ${esc(f.played_san)} → best <b>${esc(f.best_san)}</b> (-${f.cp_loss} cp)<br>${esc(f.note)}<br><button class="secondary" id="aiBtn${i}" onclick="explainFinding(${i})">Explain with AI</button><div id="ai${i}" style="margin-top: 8px;"></div></div>`).join('');
+      loadStats();
+    }
+
     async function importGames() {
       const out = document.getElementById('importOut');
       out.innerText = 'Fetching and auditing games with Stockfish...';
-      const res = await fetch('/api/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          platform: document.getElementById('platform').value,
-          username: document.getElementById('username').value,
-          rating: parseInt(document.getElementById('rating').value || '800'),
-          max_games: parseInt(document.getElementById('maxGames').value || '3')
-        })
-      });
+      let res;
+      try {
+        res = await fetch('/api/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            platform: document.getElementById('platform').value,
+            username: document.getElementById('username').value,
+            rating: parseInt(document.getElementById('rating').value || '800'),
+            max_games: parseInt(document.getElementById('maxGames').value || '3')
+          })
+        });
+      } catch (err) {
+        out.innerText = 'Could not reach the coach server. Is it still running?';
+        return;
+      }
       const data = await res.json();
       if (!res.ok) { out.innerText = 'Error: ' + data.detail; return; }
-      out.innerHTML = `Audited <b>${data.imported_games}</b> games, found <b>${data.mistakes_found}</b> key mistakes:<br>` +
-        data.findings.map(f => `<div class="alert"><b>${f.game} (Move ${f.move_num}):</b> ${f.played_san} → best <b>${f.best_san}</b> (-${f.cp_loss} cp)<br>${f.note}</div>`).join('');
-      loadStats();
+      showImportResult(data, out);
+    }
+
+    async function importPgnFile() {
+      const out = document.getElementById('importOut');
+      const file = document.getElementById('pgnFile').files[0];
+      const username = document.getElementById('username').value.trim();
+      if (!file) { out.innerText = 'Choose a .pgn file first.'; return; }
+      if (!username) { out.innerText = 'Enter your username exactly as it appears in the PGN.'; return; }
+      out.innerText = 'Reading the file and auditing games with Stockfish...';
+      let res;
+      try {
+        res = await fetch('/api/import_pgn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pgn_text: await file.text(),
+            username: username,
+            rating: parseInt(document.getElementById('rating').value || '800'),
+            max_games: parseInt(document.getElementById('maxGames').value || '3')
+          })
+        });
+      } catch (err) {
+        out.innerText = 'Could not reach the coach server. Is it still running?';
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) { out.innerText = 'Error: ' + data.detail; return; }
+      showImportResult(data, out);
     }
 
     async function loadStats() {
@@ -636,7 +818,7 @@ def index():
     }
 
     async function buildPlan() {
-      document.getElementById('planOut').innerText = 'Generating personalized training plan...';
+      document.getElementById('planOut').innerText = 'Generating your training plan... (the AI can take a minute on a slow computer)';
       const res = await fetch('/api/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -652,3 +834,6 @@ def index():
   </script>
 </body>
 </html>"""
+
+from puzzles import router as puzzle_router
+app.include_router(puzzle_router)

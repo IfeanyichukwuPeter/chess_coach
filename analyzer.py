@@ -6,7 +6,9 @@ import chess.engine
 
 STOCKFISH_PATH = os.getenv("STOCKFISH_PATH", "/usr/games/stockfish")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:1b")
+# Seconds to wait for the model. A small model on a CPU can take a while, especially on the first answer.
+OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "180"))
 
 PIECE_VALUES = {
     chess.PAWN: 1,
@@ -265,7 +267,9 @@ def evaluate_move(
     }
 
 
-def query_ollama(prompt: str) -> str | None:
+def ollama_generate(prompt: str, timeout: float | None = None, num_predict: int = 200):
+    """Ask the local Ollama model. Returns (text, None) on success or (None, explanation) on failure."""
+    wait = timeout or OLLAMA_TIMEOUT
     try:
         resp = requests.post(
             OLLAMA_URL,
@@ -273,18 +277,55 @@ def query_ollama(prompt: str) -> str | None:
                 "model": OLLAMA_MODEL,
                 "prompt": prompt,
                 "stream": False,
-                "options": {"temperature": 0.2},
+                "keep_alive": "10m",  # keep the model in memory between questions
+                "options": {"temperature": 0.2, "num_predict": num_predict},
             },
-            timeout=2,
+            timeout=(
+                3,
+                wait,
+            ),  # (connect, read): fail fast if Ollama isn't running, wait patiently if it is
         )
-        resp.raise_for_status()
-        return resp.json().get("response", "").strip()
-    except Exception:
-        return None
+    except requests.exceptions.ConnectionError:
+        return (
+            None,
+            "Ollama isn't running. Start it in a separate terminal with: ollama serve",
+        )
+    except requests.exceptions.Timeout:
+        return None, (
+            f"The model didn't finish within {int(wait)} seconds. The first answer after starting is the slowest "
+            "because the model has to load, so try again. If it keeps happening, use a smaller model or raise OLLAMA_TIMEOUT."
+        )
+    except requests.exceptions.RequestException as exc:
+        return None, f"Couldn't reach Ollama: {exc}"
+
+    if resp.status_code == 404:
+        return (
+            None,
+            f"The model '{OLLAMA_MODEL}' isn't downloaded yet. Run: ollama pull {OLLAMA_MODEL}",
+        )
+    if not resp.ok:
+        try:
+            problem = resp.json().get("error") or resp.text
+        except ValueError:
+            problem = resp.text
+        return None, f"Ollama error: {str(problem)[:300]}"
+
+    text = (resp.json().get("response") or "").strip()
+    return (
+        (text, None)
+        if text
+        else (None, "The model returned an empty answer. Try again.")
+    )
 
 
-def generate_coaching_note(detail: dict, rating: int = 800) -> str:
-    deterministic_summary = (
+def query_ollama(prompt: str, timeout: float | None = None) -> str | None:
+    text, _ = ollama_generate(prompt, timeout)
+    return text
+
+
+def deterministic_note(detail: dict) -> str:
+    """Instant, plain-text note built only from verified engine facts. Needs no model."""
+    return (
         f"{detail['played_san']} loses ~{detail['cp_loss']} centipawns. "
         f"{detail['facts']} "
         + (
@@ -295,7 +336,9 @@ def generate_coaching_note(detail: dict, rating: int = 800) -> str:
         + f"Best was {detail['best_san']} (line: {detail['pv_san']})."
     )
 
-    prompt = (
+
+def coach_prompt(detail: dict, rating: int) -> str:
+    return (
         f"You are a concise chess coach helping a ~{rating} Elo player.\n"
         f"Use ONLY the verified engine facts below. Do not invent tactics or pins not listed.\n"
         f"Phase: {detail['phase']}\n"
@@ -304,7 +347,22 @@ def generate_coaching_note(detail: dict, rating: int = 800) -> str:
         f"Best move: {detail['best_san']} | Engine line: {detail['pv_san']}\n"
         f"Opponent's best reply after the played move: {detail.get('refutation_san') or 'none found'}\n"
         "In 3 short sentences: (1) explain why the played move loses ground, using the opponent's best reply, "
-        "(2) explain what the best move accomplishes, and (3) state one practical takeaway."
+        "(2) explain what the best move accomplishes, and (3) state one practical takeaway.\n"
+        "Write plain English for a beginner: no markdown, no bullet points, and do not mention centipawns or engine scores."
     )
-    llm_reply = query_ollama(prompt)
-    return llm_reply if llm_reply else deterministic_summary
+
+
+def explain_with_ai(detail: dict, rating: int = 800):
+    """On-demand AI explanation. Returns (text, None) or (None, reason it failed)."""
+    return ollama_generate(coach_prompt(detail, rating))
+
+
+def generate_coaching_note(
+    detail: dict, rating: int = 800, use_llm: bool = False
+) -> str:
+    """Plain-text note by default. Pass use_llm=True to wait for the local model instead."""
+    if use_llm:
+        text, _ = ollama_generate(coach_prompt(detail, rating))
+        if text:
+            return text
+    return deterministic_note(detail)

@@ -1,10 +1,77 @@
 import io
+import json
+from pathlib import Path
+
 import requests
 import chess
 import chess.engine
 import chess.pgn
 from analyzer import STOCKFISH_PATH, evaluate_move, generate_coaching_note
 from db import log_mistake
+
+CACHE_DIR = Path(__file__).resolve().parent / "pgn_cache"
+CACHE_LIMIT = 200  # games remembered per account
+
+
+def _cache_path(platform: str, username: str) -> Path:
+    safe = "".join(c for c in username.lower() if c.isalnum() or c in "-_")
+    return CACHE_DIR / f"{platform}_{safe}.json"
+
+
+def load_cached_pgns(
+    platform: str, username: str, limit: int | None = None
+) -> list[str]:
+    """Games saved by earlier online imports (newest first). Empty if there are none."""
+    try:
+        games = json.loads(_cache_path(platform, username).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return games[:limit] if limit else games
+
+
+def save_pgn_cache(platform: str, username: str, pgns: list[str]) -> None:
+    """Remember fetched games so they can still be audited with no internet."""
+    if not pgns:
+        return
+    fresh = set(pgns)
+    merged = list(pgns) + [
+        g for g in load_cached_pgns(platform, username) if g not in fresh
+    ]
+    CACHE_DIR.mkdir(exist_ok=True)
+    _cache_path(platform, username).write_text(
+        json.dumps(merged[:CACHE_LIMIT]), encoding="utf-8"
+    )
+
+
+def player_color(game: chess.pgn.Game, username: str):
+    """Side the user played (exact username, ignoring case), or None if they weren't in this game."""
+    name = username.strip().casefold()
+    if game.headers.get("White", "").strip().casefold() == name:
+        return chess.WHITE
+    if game.headers.get("Black", "").strip().casefold() == name:
+        return chess.BLACK
+    return None
+
+
+def split_pgn_text(text: str, limit: int = 500) -> list[str]:
+    """Split the contents of a .pgn file into individual games (skips empty ones)."""
+    handle, games = io.StringIO(text), []
+    while len(games) < limit:
+        game = chess.pgn.read_game(handle)
+        if game is None:
+            break
+        if game.next() is not None:
+            games.append(str(game))
+    return games
+
+
+def games_played_by(pgns: list[str], username: str) -> list[str]:
+    mine = []
+    for pgn_text in pgns:
+        game = chess.pgn.read_game(io.StringIO(pgn_text))
+        if game and player_color(game, username) is not None:
+            mine.append(pgn_text)
+    return mine
 
 
 def fetch_lichess_pgns(username: str, max_games: int = 5) -> list[str]:
@@ -27,11 +94,15 @@ def fetch_chesscom_pgns(username: str, max_games: int = 5) -> list[str]:
     archives = archives_resp.json().get("archives", [])
     if not archives:
         return []
-    latest_games = requests.get(archives[-1], headers=headers, timeout=15).json().get("games", [])
-    return [g["pgn"] for g in latest_games[-max_games:] if "pgn" in g]
+    latest_games = (
+        requests.get(archives[-1], headers=headers, timeout=15).json().get("games", [])
+    )
+    return [g["pgn"] for g in reversed(latest_games[-max_games:]) if "pgn" in g]
 
 
-def audit_pgn_list(pgns: list[str], source: str, username: str, rating: int = 1200, threshold: int = 120) -> list[dict]:
+def audit_pgn_list(
+    pgns: list[str], source: str, username: str, rating: int = 800, threshold: int = 120
+) -> list[dict]:
     findings = []
     with chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH) as engine:
         for pgn_text in pgns:
@@ -41,14 +112,18 @@ def audit_pgn_list(pgns: list[str], source: str, username: str, rating: int = 12
             white = game.headers.get("White", "")
             black = game.headers.get("Black", "")
             game_label = f"{white} vs {black}"
-            user_color = chess.WHITE if username.lower() in white.lower() else chess.BLACK
+            user_color = player_color(game, username)
+            if user_color is None:
+                continue
 
             board = game.board()
             for move in game.mainline_moves():
                 if board.turn == user_color:
                     detail = evaluate_move(board, move, engine, depth=13)
                     if detail["cp_loss"] >= threshold:
-                        note = generate_coaching_note(detail, rating)
+                        note = generate_coaching_note(
+                            detail, rating
+                        )  # instant plain-text note; AI explanation is on demand
                         log_mistake(
                             source=source,
                             game_id=game_label,
@@ -60,11 +135,13 @@ def audit_pgn_list(pgns: list[str], source: str, username: str, rating: int = 12
                             facts=detail["facts"],
                             note=note,
                         )
-                        findings.append({
-                            "game": game_label,
-                            "move_num": board.fullmove_number,
-                            **detail,
-                            "note": note,
-                        })
+                        findings.append(
+                            {
+                                "game": game_label,
+                                "move_num": board.fullmove_number,
+                                **detail,
+                                "note": note,
+                            }
+                        )
                 board.push(move)
     return findings
